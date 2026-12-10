@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chess</title>
+<style>
+  :root { --bg:#1b2430; --light:#e3e9ef; --dark:#6d88a3; --pick:#f0c05a; --text:#e8edf2; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    background: var(--bg); color: var(--text); font-family: system-ui, sans-serif;
+  }
+  #status { font-size: 1.1rem; min-height: 1.5em; text-align: center; padding: 0 12px; }
+  #board {grid-template-rows: repeat(8, minmax(0, 1fr));
+    display: grid; grid-template-columns: repeat(8, 1fr);
+    width: min(96vw, 460px); aspect-ratio: 1;
+    border-radius: 6px; overflow: hidden; box-shadow: 0 8px 24px #0006;
+  }
+  .sq {aspect-ratio: 1 / 1;
+    position: relative; display: flex; align-items: center; justify-content: center;
+    font-size: min(10.5vw, 48px); line-height: 1;
+    cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent;
+  }
+  .l { background: var(--light); }
+  .d { background: var(--dark); }
+  .w { color: #fff; text-shadow: 0 0 2px #000, 0 0 2px #000, 0 1px 3px #000; }
+  .b { color: #14181d; }
+  .sel { background: var(--pick) !important; }
+  .chk { background: #d9534f !important; }
+  .mv::after, .cap::after {
+    content: ""; position: absolute; border-radius: 50%;
+    width: 28%; height: 28%; background: #0003;
+  }
+  .cap::after { width: 88%; height: 88%; background: none; border: 4px solid #0005; }
+  .bar { display: flex; gap: 10px; }
+  button {
+    font: inherit; padding: 10px 18px; border: 0; border-radius: 8px;
+    background: #2f3e50; color: var(--text);
+  }
+  button:active { background: #3d5068; }
+</style>
+</head>
+<body>
+  <div id="status"></div>
+  <div id="board"></div>
+  <div class="bar">
+    <button onclick="newGame()">New game</button>
+    <button onclick="undo()">Undo</button>
+    <button id="mode" onclick="toggleMode()">Vs computer</button>
+  </div>
+
+<script>
+  // Uppercase = white pieces, lowercase = black pieces. '' = empty square.
+  const G = { P:'♟', N:'♞', B:'♝', R:'♜', Q:'♛', K:'♚' };
+  const isW = p => p === p.toUpperCase();
+  const row = s => s.split('');
+  const start = () => [
+    ...row('rnbqkbnr'), ...row('pppppppp'), ...Array(32).fill(''),
+    ...row('PPPPPPPP'), ...row('RNBQKBNR')
+  ];
+
+  const D = {
+    n: [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]],
+    r: [[1,0],[-1,0],[0,1],[0,-1]],
+    b: [[1,1],[1,-1],[-1,1],[-1,-1]]
+  };
+  D.q = D.k = [...D.r, ...D.b];
+
+  const inb = (y, x) => y >= 0 && y < 8 && x >= 0 && x < 8;
+
+  // Moves a piece could make, ignoring whether its own king ends up in check
+  function pseudo(b, i) {
+    const p = b[i], w = isW(p), t = p.toLowerCase(), r = i >> 3, c = i & 7, out = [];
+    if (t === 'p') {
+      const d = w ? -1 : 1;
+      if (inb(r + d, c) && !b[(r + d) * 8 + c]) {
+        out.push((r + d) * 8 + c);
+        if (r === (w ? 6 : 1) && !b[(r + 2 * d) * 8 + c]) out.push((r + 2 * d) * 8 + c);
+      }
+      for (const dc of [-1, 1]) {
+        if (inb(r + d, c + dc)) {
+          const q = b[(r + d) * 8 + c + dc];
+          if (q && isW(q) !== w) out.push((r + d) * 8 + c + dc);
+        }
+      }
+      return out;
+    }
+    const step = t === 'n' || t === 'k';
+    for (const [dy, dx] of D[t]) {
+      for (let k = 1; k < 8; k++) {
+        const y = r + dy * k, x = c + dx * k;
+        if (!inb(y, x)) break;
+        const q = b[y * 8 + x];
+        if (!q) out.push(y * 8 + x);
+        else { if (isW(q) !== w) out.push(y * 8 + x); break; }
+        if (step) break;
+      }
+    }
+    return out;
+  }
+
+  function inCheck(b, w) {
+    const k = b.indexOf(w ? 'K' : 'k');
+    return b.some((p, i) => p && isW(p) !== w && pseudo(b, i).includes(k));
+  }
+
+  // Only moves that do not leave your own king in check
+  function legal(b, i) {
+    const w = isW(b[i]);
+    return pseudo(b, i).filter(j => {
+      const n = b.slice(); n[j] = n[i]; n[i] = '';
+      return !inCheck(n, w);
+    });
+  }
+
+  const canMove = (b, w) => b.some((p, i) => p && isW(p) === w && legal(b, i).length);
+
+  // ---- Computer opponent (plays Black) ----
+  const VAL = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };
+  const DEPTH = 3;   // 2 = faster and weaker, 4 = stronger but slow on a phone
+
+  function evalB(b) {   // positive = good for White
+    let s = 0;
+    b.forEach((p, i) => {
+      if (!p) return;
+      const t = p.toLowerCase(), w = isW(p), r = i >> 3, c = i & 7;
+      let v = VAL[t];
+      if (t !== 'k') v += (6 - Math.abs(2 * r - 7) - Math.abs(2 * c - 7)) * 2;  // prefer the centre
+      if (t === 'p') v += (w ? 6 - r : r - 1) * 6;                              // push pawns forward
+      s += w ? v : -v;
+    });
+    return s;
+  }
+
+  function apply(b, i, j) {
+    const n = b.slice(); n[j] = n[i]; n[i] = '';
+    if (n[j] === 'P' && j < 8) n[j] = 'Q';    // pawn becomes a queen
+    if (n[j] === 'p' && j > 55) n[j] = 'q';
+    return n;
+  }
+
+  function allMoves(b, w) {
+    const out = [];
+    b.forEach((p, i) => { if (p && isW(p) === w) legal(b, i).forEach(j => out.push([i, j])); });
+    return out;
+  }
+
+  // Negamax with alpha-beta pruning: score from the point of view of side w
+  function search(b, w, d, a, be) {
+    if (d === 0) return (w ? 1 : -1) * evalB(b);
+    const ms = allMoves(b, w);
+    if (!ms.length) return inCheck(b, w) ? -99999 - d : 0;
+    const cv = m => b[m[1]] ? VAL[b[m[1]].toLowerCase()] : 0;
+    ms.sort((x, y) => cv(y) - cv(x));          // look at captures first
+    let best = -Infinity;
+    for (const [i, j] of ms) {
+      const sc = -search(apply(b, i, j), !w, d - 1, -be, -a);
+      if (sc > best) best = sc;
+      if (best > a) a = best;
+      if (a >= be) break;
+    }
+    return best;
+  }
+
+  function aiMove() {
+    const ms = allMoves(board, false);
+    ms.sort(() => Math.random() - 0.5);        // some variety between games
+    let best = null, bs = -Infinity;
+    for (const [i, j] of ms) {
+      const sc = -search(apply(board, i, j), true, DEPTH - 1, -Infinity, -bs);
+      if (sc > bs) { bs = sc; best = [i, j]; }
+    }
+    return best;
+  }
+
+  function computerMove() {
+    const g = gid;
+    thinking = true; render();
+    setTimeout(() => {
+      if (g !== gid) return;
+      const m = aiMove();
+      thinking = false;
+      if (m) {
+        hist.push({ b: board.slice(), t: turn });
+        board = apply(board, m[0], m[1]);
+        turn = !turn;
+      }
+      render();
+    }, 80);
+  }
+
+  function toggleMode() {
+    vsAI = !vsAI;
+    document.getElementById('mode').textContent = vsAI ? 'Vs computer' : '2 players';
+    newGame();
+  }
+
+  let board, turn, sel, moves, hist, over, thinking = false, vsAI = true, gid = 0;
+  const el = document.getElementById('board');
+  const st = document.getElementById('status');
+
+  function newGame() {
+    board = start(); turn = true; sel = null; moves = []; hist = [];
+    gid++; thinking = false;
+    render();
+  }
+
+  function undo() {
+    if (thinking) return;
+    let h = hist.pop();
+    if (vsAI && h && !h.t) h = hist.pop() || h;   // take back the computer move and yours
+    if (h) { board = h.b; turn = h.t; sel = null; moves = []; render(); }
+  }
+
+  function tap(i) {
+    if (over || thinking || (vsAI && !turn)) return;
+    const p = board[i];
+    if (sel !== null && moves.includes(i)) {
+      hist.push({ b: board.slice(), t: turn });
+      board = apply(board, sel, i);
+      turn = !turn; sel = null; moves = [];
+    } else if (p && isW(p) === turn) {
+      sel = i; moves = legal(board, i);
+    } else {
+      sel = null; moves = [];
+    }
+    render();
+    if (vsAI && !turn && !over) computerMove();
+  }
+
+  function render() {
+    const chk = inCheck(board, turn), can = canMove(board, turn);
+    over = !can;
+    const side = turn ? 'White' : 'Black';
+    st.textContent = !can
+      ? (chk ? `Checkmate. ${turn ? 'Black' : 'White'} wins.` : 'Stalemate. The game is a draw.')
+      : chk ? `${side} is in check` : `${side} to move`;
+    if (thinking) st.textContent = 'Computer is thinking...';
+
+    el.innerHTML = '';
+    board.forEach((p, i) => {
+      const s = document.createElement('div');
+      let cls = 'sq ' + (((i >> 3) + (i & 7)) % 2 ? 'd' : 'l');
+      if (i === sel) cls += ' sel';
+      if (moves.includes(i)) cls += p ? ' cap' : ' mv';
+      if (chk && p === (turn ? 'K' : 'k')) cls += ' chk';
+      s.className = cls;
+      if (p) {
+        s.textContent = G[p.toUpperCase()] + '\uFE0E';
+        s.classList.add(isW(p) ? 'w' : 'b');
+      }
+      s.onclick = () => tap(i);
+      el.appendChild(s);
+    });
+  }
+
+  newGame();
+</script>
+</body>
+</html>
